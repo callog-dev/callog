@@ -22,6 +22,7 @@ export const IDENTITY_SOURCES = [
   "sync",
   "verified_domain",
   "commit_heuristic",
+  "profile_match",
   "oauth",
   "deeplink",
   "admin",

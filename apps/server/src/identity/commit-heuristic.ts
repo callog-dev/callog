@@ -6,6 +6,7 @@ export interface CommitSample {
   login: string;
   githubId: number;
   email: string;
+  name?: string;
   at: Date;
 }
 
