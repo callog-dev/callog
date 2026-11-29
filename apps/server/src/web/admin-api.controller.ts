@@ -45,6 +45,7 @@ import {
 import type { AccessGaps } from "../github/app-access";
 import { AppAccessService } from "../github/app-access.service";
 import { GithubAppService } from "../github/github-app.service";
+import { guessSignals, type GuessSignal } from "../identity/link-guesses";
 import { PeopleService } from "../identity/people.service";
 import { AuditService } from "../audit/audit.service";
 import { LifecycleJobs } from "../lifecycle/lifecycle.jobs";
@@ -439,18 +440,31 @@ export class AdminApiController {
     };
   }
 
-  /** Links guessed from commit history, waiting for an admin to confirm or reject them. */
+  /**
+   * Links guessed from commits or from names, logins and personal emails, waiting for an admin
+   * to confirm or reject them; `signals` says what each guess rests on.
+   */
   @Get("identities/suggested")
   async suggestedLinks(@Req() req: SessionRequest) {
+    const { tenantId } = req.session!;
     const rows = await this.db
       .select({ identity: identities, person: { id: persons.id, name: persons.displayName } })
       .from(identities)
       .innerJoin(persons, eq(persons.id, identities.personId))
-      .where(
-        and(eq(identities.tenantId, req.session!.tenantId), eq(identities.confidence, "suggested")),
-      )
+      .where(and(eq(identities.tenantId, tenantId), eq(identities.confidence, "suggested")))
       .orderBy(persons.displayName, identities.createdAt);
-    return rows.map((r) => ({ ...identityView(r.identity), person: r.person }));
+    const signals = await guessSignals(
+      this.audit,
+      tenantId,
+      rows.map((r) => r.person.id),
+    );
+    return rows.map((r) => ({
+      ...identityView(r.identity),
+      person: r.person,
+      signals: (r.identity.source === "commit_heuristic"
+        ? ["commits"]
+        : (signals(r.identity.externalId, r.person.id) ?? [])) satisfies GuessSignal[],
+    }));
   }
 
   /** Active people for pickers (link an account, grant the admin role). */
@@ -540,11 +554,8 @@ export class AdminApiController {
   @Delete("identities/:id")
   @HttpCode(204)
   async unlink(@Req() req: SessionRequest, @Param("id", ParseUUIDPipe) id: string): Promise<void> {
-    const rows = await this.db
-      .delete(identities)
-      .where(and(eq(identities.tenantId, req.session!.tenantId), eq(identities.id, id)))
-      .returning({ id: identities.id });
-    if (rows.length === 0) throw new NotFoundException();
+    const session = req.session!;
+    if (!(await this.people.unlink(session.tenantId, id, session))) throw new NotFoundException();
   }
 
   /** Links an account to a person by hand (verified, source admin); resolves GitHub logins to ids. */

@@ -37,6 +37,22 @@ export class AuditService {
     });
   }
 
+  /** Every entry of one action, oldest first; only those about `subjectPersonIds` when given. */
+  async entries(tenantId: string, action: string, subjectPersonIds?: string[]) {
+    if (subjectPersonIds?.length === 0) return [];
+    return this.db
+      .select({ subjectPersonId: auditLog.subjectPersonId, details: auditLog.details })
+      .from(auditLog)
+      .where(
+        and(
+          eq(auditLog.tenantId, tenantId),
+          eq(auditLog.action, action),
+          subjectPersonIds ? inArray(auditLog.subjectPersonId, subjectPersonIds) : undefined,
+        ),
+      )
+      .orderBy(auditLog.createdAt);
+  }
+
   /** When each action last happened and its details, e.g. a maintenance task's last run. */
   async latest(tenantId: string, actions: readonly string[]) {
     const rows = await this.db

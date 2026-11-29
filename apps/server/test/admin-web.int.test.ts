@@ -13,6 +13,7 @@ import {
 } from "../src/db/schema";
 import { PlaceChecks } from "../src/channels/place-checks";
 import { AppAccessService } from "../src/github/app-access.service";
+import { GithubIdentitySync } from "../src/identity/github-identity-sync";
 import { PeopleService } from "../src/identity/people.service";
 import { SlackConnectionsService } from "../src/slack/slack-connections.service";
 import type { FakeGithub } from "./setup/fake-github";
@@ -625,6 +626,35 @@ teams:
       source: "admin",
     });
     expect(after.find((i) => i.handle === "nope")).toBeUndefined();
+  });
+
+  it("shows why a link was guessed and does not guess a rejected link again", async () => {
+    const { personId: carol } = await app.get(PeopleService).linkAccounts(tenantId, {
+      displayName: "Carol Diaz",
+      accounts: [
+        {
+          provider: "email",
+          externalId: "carol.diaz@acme.com",
+          source: "sync",
+          confidence: "verified",
+        },
+      ],
+    });
+    github.members.push({ login: "carol-diaz-acme", id: 60, name: "Carol Diaz" });
+    const sync = app.get(GithubIdentitySync);
+    await sync.sync(tenantId);
+
+    const [guess] = (await call("GET", "/api/admin/identities/suggested")).json();
+    expect(guess).toMatchObject({
+      handle: "carol-diaz-acme",
+      source: "profile_match",
+      person: { id: carol },
+      signals: ["name", "login"],
+    });
+    expect((await call("DELETE", `/api/admin/identities/${guess.id}`)).statusCode).toBe(204);
+
+    await sync.sync(tenantId);
+    expect((await call("GET", "/api/admin/identities/suggested")).json()).toEqual([]);
   });
 
   it("manages API keys", async () => {

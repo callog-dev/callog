@@ -330,6 +330,23 @@ it to the account and its email is someone's work email. At least 3 such commits
 make it a suggestion that an admin confirms in **People**. Commits are read from the
 repositories the GitHub App is installed on, the default branch only.
 
+**Members without work emails in commits.** For the rest Callog only suggests a link, when
+their GitHub data points to exactly one person:
+
+- the name on the GitHub profile or in commits matches the person's name: the same words,
+  ignoring case, accents and order, or one name adding a middle name to the other;
+- the login, without trailing parts such as `-acme` or `-dev` and without digits, spells the
+  part of the person's work email before the `@` (`john-smith-acme`, `johnsmith42` →
+  `john.smith@…`);
+- a personal email the member commits with has the same part before the `@`
+  (`johnsmith@gmail.com` → `john.smith@…`).
+
+A one-word name or email (`Omar`, `omar@…`) never suggests a link on its own; it only backs up
+other evidence for the same person. When a name fits several people, or several members fit one
+person, nothing is suggested. **People → Suggested links** shows why each link was guessed.
+Rejecting a guess is final: the next syncs do not make it again. To link that account later,
+use **Link** on the person's page.
+
 **Several email domains.** When people commit as `alice@acme.com` but their Slack email is
 `alice@acme.io`, list the organization's domains in `config.yaml`:
 

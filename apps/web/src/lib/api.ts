@@ -208,6 +208,7 @@ export type AdminIdentity = AdminPerson["identities"][number];
 
 export interface SuggestedLink extends AdminIdentity {
   person: PersonOption;
+  signals: ("commits" | "name" | "login" | "email")[];
 }
 
 export interface PersonDetails extends AdminPerson {

@@ -16,11 +16,13 @@ class HttpError extends Error {
 export interface FakeUser {
   login: string;
   id: number;
+  name?: string;
 }
 
 export interface FakeCommit {
   author: FakeUser | null;
   email: string;
+  name?: string;
   /** Commit date; now by default. */
   date?: Date;
 }
@@ -72,11 +74,27 @@ export class FakeGithub {
   async installationOctokit(_installationId: number) {
     return {
       request: (route: string, params: Record<string, string>) => this.request(route, params),
-      graphql: (_query: string, _vars: Record<string, unknown>) => this.graphql(),
+      graphql: (query: string, _vars: Record<string, unknown>) => this.graphql(query),
     };
   }
 
-  private async graphql() {
+  private async graphql(query: string) {
+    if (this.down) throw new HttpError(502);
+    if (!query.includes("organizationVerifiedDomainEmails")) {
+      this.requests.push("graphql membersWithRole");
+      return {
+        organization: {
+          membersWithRole: {
+            pageInfo: { hasNextPage: false, endCursor: null },
+            nodes: this.members.map((m) => ({
+              login: m.login,
+              databaseId: m.id,
+              name: m.name ?? null,
+            })),
+          },
+        },
+      };
+    }
     if (!this.verifiedDomainEmails) {
       throw new Error("Field 'organizationVerifiedDomainEmails' requires GitHub Enterprise Cloud");
     }
@@ -162,7 +180,7 @@ export class FakeGithub {
             const date = (c.date ?? now).toISOString();
             return {
               author: c.author,
-              commit: { author: { email: c.email, date }, committer: { date } },
+              commit: { author: { email: c.email, name: c.name, date }, committer: { date } },
             };
           }),
         };

@@ -10,6 +10,16 @@ versions follow [semver](https://semver.org/): a **minor** release is a regular 
 
 ### Added
 
+- Suggested GitHub links for members whose commits carry no work email. When the name on
+  their GitHub profile or commits, their login without suffixes and digits
+  (`john-smith-acme` → `john.smith@…`), or the part of a personal commit email before the `@`
+  points to exactly one person, an admin sees a suggestion in **People → Suggested links**,
+  with a **Why** column naming every kind of evidence that agrees. Names are compared as sets
+  of words without diacritics; a one-word name or email only backs up other evidence. Nothing
+  is suggested when several people or several members fit. Suggestions are not used for
+  mentions until confirmed.
+- Rejecting a suggested link (or unlinking a link guessed from commits) is remembered in the
+  audit log: later syncs do not guess that pair again.
 - `email_domains` in `config.yaml`: the organization's work email domains. A commit made as
   `alice@acme.com` (or such a verified domain email) links the GitHub account of the person
   whose Slack email is `alice@acme.io` when both domains are listed, with the same confidence
