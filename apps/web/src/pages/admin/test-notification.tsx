@@ -31,7 +31,7 @@ import {
 } from "@/lib/api";
 
 /** The release of the GitHub Action the snippet pins; bump it with every release. */
-const ACTION_REF = "callog-dev/callog/packages/action@v0.5.1";
+const ACTION_REF = "callog-dev/callog/packages/action@v0.5.2";
 const POLL_MS = 1_000;
 const FINAL = new Set(["delivered", "partially_failed", "failed"]);
 

@@ -6,7 +6,7 @@ versions follow [semver](https://semver.org/): a **minor** release is a regular 
 [docs/upgrade.md](docs/upgrade.md). Every release has an
 **Operator actions** section, even when it says "none".
 
-## [Unreleased]
+## [0.5.2]
 
 ### Added
 
@@ -23,9 +23,7 @@ versions follow [semver](https://semver.org/): a **minor** release is a regular 
 - `email_domains` in `config.yaml`: the organization's work email domains. A commit made as
   `alice@acme.com` (or such a verified domain email) links the GitHub account of the person
   whose Slack email is `alice@acme.io` when both domains are listed, with the same confidence
-  as the Slack email itself. Public mail
-  providers are rejected.
-
+  as the Slack email itself. Public mail providers are rejected.
 - The Slack channels behind places are checked when a config is loaded, not in the first
   notification. A place whose channel does not exist, was renamed or archived, or is private
   without the bot in it is named on the Config page and in Settings → Places. A rate limit
@@ -81,13 +79,19 @@ versions follow [semver](https://semver.org/): a **minor** release is a regular 
 
 ### Operator actions
 
-None. To see the state of the places of a config that was loaded before the upgrade, press
-**Load now** on the Config page once. In a large workspace, inviting the bot to the channels
-it posts to (or giving a place the channel ID instead of its name) keeps the lookup to a
-single request. Config repos already created from the template are not affected.
-The GitHub sync reads a year of commits: a repository with more than 100 commits a year
-takes a few more GitHub API requests per hourly sync, at most 5 per repository. A config repo
-that sets `email_domains` needs the `notify validate` action of this release.
+- Recommended: list the organization's work email domains in `email_domains` of
+  `config.yaml` (for example `[acme.io, acme.com]`), so commits made with any of them link
+  GitHub accounts. Change the config repo after the upgrade, with the `notify validate`
+  action of this release: the previous version rejects the key.
+- Senders that read another sender's notification with `GET /v1/notifications/:id` now get
+  `404`.
+- Migration `0019` (two columns in `notifications`) runs at start unless
+  `MIGRATE_ON_START=false`; no new grants.
+- To see the state of the places of a config loaded before the upgrade, press **Load now** on
+  the Config page once. In a large workspace, invite the bot to the channels it posts to, or
+  give places channel IDs, to keep each lookup to one Slack request.
+- The GitHub sync reads a year of commits: up to 5 more GitHub API requests per repository
+  per hourly sync, for repositories with more than 100 commits a year.
 
 ## [0.5.1]
 
