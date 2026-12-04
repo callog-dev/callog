@@ -62,7 +62,7 @@ const COLUMNS: ColumnDef<PlaceInfo>[] = [
       <>
         <ProviderBadge provider={place.channel}>{place.room}</ProviderBadge>
         {place.issue && (
-          <p className={cn("mt-1 text-xs", ISSUE_LEVEL_TEXT[place.issue.level])}>
+          <p className={cn("mt-1 text-xs whitespace-normal", ISSUE_LEVEL_TEXT[place.issue.level])}>
             {place.issue.message}
           </p>
         )}

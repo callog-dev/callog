@@ -97,7 +97,7 @@ export function TestNotificationDialog({
 
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent>
+      <DialogContent className="sm:max-w-md">
         <DialogHeader>
           <DialogTitle>Send a test notification</DialogTitle>
           <DialogDescription>
