@@ -8,6 +8,7 @@ import { PersonName } from "@/components/person-name";
 import { RouteTabs } from "@/components/route-tabs";
 import { ProviderBadge } from "@/components/provider-badge";
 import { EmptyState, ErrorState } from "@/components/states";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useUrlState } from "@/hooks/use-url-state";
@@ -217,7 +218,8 @@ function Suggested() {
   return (
     <>
       <p className="text-sm text-muted-foreground">
-        Guessed from commit history; confirm them before they are used for mentions.
+        Guessed from commit history or from a unique match of name, login or personal email; confirm
+        them before they are used for mentions. A rejected guess is not made again.
       </p>
       <DataTable
         columns={columns}
@@ -251,6 +253,19 @@ function suggestedColumns(
         >
           {l.person.name}
         </Link>
+      ),
+    },
+    {
+      id: "why",
+      header: "Why",
+      cell: ({ row: { original: l } }) => (
+        <span className="inline-flex gap-1">
+          {l.signals.map((s) => (
+            <Badge key={s} variant="outline" className="font-normal">
+              {s}
+            </Badge>
+          ))}
+        </span>
       ),
     },
     actionsColumn((l) => (

@@ -16,11 +16,15 @@ class HttpError extends Error {
 export interface FakeUser {
   login: string;
   id: number;
+  name?: string;
 }
 
 export interface FakeCommit {
   author: FakeUser | null;
   email: string;
+  name?: string;
+  /** Commit date; now by default. */
+  date?: Date;
 }
 
 /** In-memory stand-in for the GitHub API routes the server uses. */
@@ -70,11 +74,27 @@ export class FakeGithub {
   async installationOctokit(_installationId: number) {
     return {
       request: (route: string, params: Record<string, string>) => this.request(route, params),
-      graphql: (_query: string, _vars: Record<string, unknown>) => this.graphql(),
+      graphql: (query: string, _vars: Record<string, unknown>) => this.graphql(query),
     };
   }
 
-  private async graphql() {
+  private async graphql(query: string) {
+    if (this.down) throw new HttpError(502);
+    if (!query.includes("organizationVerifiedDomainEmails")) {
+      this.requests.push("graphql membersWithRole");
+      return {
+        organization: {
+          membersWithRole: {
+            pageInfo: { hasNextPage: false, endCursor: null },
+            nodes: this.members.map((m) => ({
+              login: m.login,
+              databaseId: m.id,
+              name: m.name ?? null,
+            })),
+          },
+        },
+      };
+    }
     if (!this.verifiedDomainEmails) {
       throw new Error("Field 'organizationVerifiedDomainEmails' requires GitHub Enterprise Cloud");
     }
@@ -152,11 +172,17 @@ export class FakeGithub {
         if (error) throw new HttpError(error);
         const commits = this.commits.get(`${p.owner}/${p.repo}`);
         if (!commits) throw new HttpError(409); // empty repository
+        const now = new Date();
+        const since = p.since ? new Date(p.since) : undefined;
+        const listed = commits.filter((c) => !since || (c.date ?? now) >= since);
         return {
-          data: this.page(commits, p).map((c) => ({
-            author: c.author,
-            commit: { author: { email: c.email } },
-          })),
+          data: this.page(listed, p).map((c) => {
+            const date = (c.date ?? now).toISOString();
+            return {
+              author: c.author,
+              commit: { author: { email: c.email, name: c.name, date }, committer: { date } },
+            };
+          }),
         };
       }
     }

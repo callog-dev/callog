@@ -6,6 +6,93 @@ versions follow [semver](https://semver.org/): a **minor** release is a regular 
 [docs/upgrade.md](docs/upgrade.md). Every release has an
 **Operator actions** section, even when it says "none".
 
+## [0.5.2]
+
+### Added
+
+- Suggested GitHub links for members whose commits carry no work email. When the name on
+  their GitHub profile or commits, their login without suffixes and digits
+  (`john-smith-acme` → `john.smith@…`), or the part of a personal commit email before the `@`
+  points to exactly one person, an admin sees a suggestion in **People → Suggested links**,
+  with a **Why** column naming every kind of evidence that agrees. Names are compared as sets
+  of words without diacritics; a one-word name or email only backs up other evidence. Nothing
+  is suggested when several people or several members fit. Suggestions are not used for
+  mentions until confirmed.
+- Rejecting a suggested link (or unlinking a link guessed from commits) is remembered in the
+  audit log: later syncs do not guess that pair again.
+- `email_domains` in `config.yaml`: the organization's work email domains. A commit made as
+  `alice@acme.com` (or such a verified domain email) links the GitHub account of the person
+  whose Slack email is `alice@acme.io` when both domains are listed, with the same confidence
+  as the Slack email itself. Public mail providers are rejected.
+- The Slack channels behind places are checked when a config is loaded, not in the first
+  notification. A place whose channel does not exist, was renamed or archived, or is private
+  without the bot in it is named on the Config page and in Settings → Places. A rate limit
+  from Slack does not reject the config: the place is marked as not checked yet and the check
+  runs again. **Load now** on the Config page checks the places again, also when the config
+  has not changed; so does connecting a workspace.
+- A notification that is not delivered yet can be stopped: **Cancel sending** in its panel on
+  the Deliveries page. Deliveries not sent yet become `cancelled` and are not retried; messages
+  already sent stay, and a send already on its way when you cancel still lands. The
+  notification gets the status `cancelled`, the panel says who cancelled it and when, and the
+  action is recorded in the audit log. `GET /v1/notifications/:id` returns the new status and
+  `cancelled: { at, by: { type: "admin" } }`, without naming the admin. A cancelled repeat of
+  a grouped notification edits nothing and is not counted in "Repeated N times".
+- A sender can cancel its own notification while it is not delivered yet:
+  `POST /v1/notifications/:id/cancel` with the API key or the GitHub Actions OIDC token it was
+  sent with. It answers `200 { id, status: "cancelled" }`, `409` with the notification's
+  current `status` when it is too late (`delivered`, `failed`, already `cancelled`, …), and
+  `404` when there is no such notification or another sender sent it. The Deliveries panel
+  names the API key or repository that cancelled it, and so does the `notification.cancelled`
+  audit entry.
+
+### Changed
+
+- GitHub accounts are matched against commits of the last year instead of the last 90 days.
+  A work email in older or rare commits now suggests a link for an admin to confirm; a link
+  usable for mentions still needs 3 commits in the last 90 days.
+- The GitHub sync report (`POST /admin/tenants/:id/github/sync` and the log) lists members
+  with only a suggested link in `suggestedMembers`. `unmatched` now holds only members with
+  no link at all; before, suggested members were counted there too.
+
+- `GET /v1/notifications/:id` answers only the sender of the notification — the same API key,
+  or the same repository for GitHub Actions. Other senders of the organization get `404`, as
+  for a notification that does not exist. Before, any sender of the organization could read it.
+- A config repo created from the template no longer points at `#general`. Its place,
+  `updates`, starts with the placeholder `<channel ID or #name>`, and a config that still has
+  it is rejected by `notify validate` and by the server with
+  `places.updates.slack: set a channel`. A place that names `#general` on purpose keeps working.
+- "Send test" says where the test goes and asks before it sends. A test is a real notification
+  of the route: it is posted to the route's places and channels, and to you only when the
+  route sends personal copies. The checklist used to call it "to yourself"; now the places
+  are listed in a confirmation, and nothing is posted until you confirm.
+
+### Fixed
+
+- A notification to a Slack channel given by name no longer fails with `slack: ratelimited`
+  in a workspace with thousands of channels. The name is looked up among the channels the bot
+  is a member of first, and only then among all public channels, stopping at the page that
+  has it. A rate limit from Slack is waited out instead of failing the delivery, and a retry
+  continues the listing where it stopped instead of starting over.
+- Long content no longer spills out of dialogs and pages: the "Send test" dialog keeps its
+  buttons inside, wide tables scroll on their own instead of the whole page, and a place's
+  problem on the Places page wraps.
+
+### Operator actions
+
+- Recommended: list the organization's work email domains in `email_domains` of
+  `config.yaml` (for example `[acme.io, acme.com]`), so commits made with any of them link
+  GitHub accounts. Change the config repo after the upgrade, with the `notify validate`
+  action of this release: the previous version rejects the key.
+- Senders that read another sender's notification with `GET /v1/notifications/:id` now get
+  `404`.
+- Migration `0019` (two columns in `notifications`) runs at start unless
+  `MIGRATE_ON_START=false`; no new grants.
+- To see the state of the places of a config loaded before the upgrade, press **Load now** on
+  the Config page once. In a large workspace, invite the bot to the channels it posts to, or
+  give places channel IDs, to keep each lookup to one Slack request.
+- The GitHub sync reads a year of commits: up to 5 more GitHub API requests per repository
+  per hourly sync, for repositories with more than 100 commits a year.
+
 ## [0.5.1]
 
 ### Added

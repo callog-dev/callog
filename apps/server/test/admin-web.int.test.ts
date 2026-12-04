@@ -1,5 +1,5 @@
 import type { NestFastifyApplication } from "@nestjs/platform-fastify";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { DB, type Db } from "../src/db/db";
 import {
@@ -11,9 +11,13 @@ import {
   tenants,
   unmappedRecipients,
 } from "../src/db/schema";
+import { PlaceChecks } from "../src/channels/place-checks";
 import { AppAccessService } from "../src/github/app-access.service";
+import { GithubIdentitySync } from "../src/identity/github-identity-sync";
 import { PeopleService } from "../src/identity/people.service";
+import { SlackConnectionsService } from "../src/slack/slack-connections.service";
 import type { FakeGithub } from "./setup/fake-github";
+import { GOOD_SLACK_TOKEN } from "./setup/fake-slack";
 import { createTestApp, createTenant, activateConfig } from "./setup/test-app";
 import { webLogin } from "./setup/web-login";
 
@@ -86,7 +90,7 @@ describe("admin web API (integration)", () => {
   });
 
   const call = (
-    method: "GET" | "POST" | "DELETE",
+    method: "GET" | "POST" | "PUT" | "DELETE",
     url: string,
     payload?: object,
     cookie = adminCookie,
@@ -524,6 +528,35 @@ teams:
     expect((await call("POST", `/api/admin/notifications/${missing}/retry`)).statusCode).toBe(404);
   });
 
+  it("cancels a notification that is still on its way, once", async () => {
+    const [n] = await db
+      .insert(notifications)
+      .values({
+        tenantId,
+        routeId: "r",
+        configVersionId: versionId,
+        source: { type: "api_key", apiKeyId: "k", apiKeyName: "ci" },
+        status: "processing",
+      })
+      .returning();
+    await db
+      .insert(deliveries)
+      .values({ tenantId, notificationId: n!.id, provider: "slack", destination: "C0A" });
+
+    const res = await call("POST", `/api/admin/notifications/${n!.id}/cancel`);
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ status: "cancelled" });
+    const shown = (await call("GET", `/api/admin/notifications/${n!.id}`)).json();
+    expect(shown).toMatchObject({
+      status: "cancelled",
+      cancelled: { at: expect.any(String), by: { type: "admin", actor: "@alice-gh" } },
+      deliveries: [{ status: "cancelled" }],
+    });
+    expect((await call("POST", `/api/admin/notifications/${n!.id}/cancel`)).statusCode).toBe(409);
+    const missing = "00000000-0000-4000-8000-000000000000";
+    expect((await call("POST", `/api/admin/notifications/${missing}/cancel`)).statusCode).toBe(404);
+  });
+
   it("links an unmapped recipient to a person and clears it from the report", async () => {
     await db
       .insert(unmappedRecipients)
@@ -595,6 +628,35 @@ teams:
     expect(after.find((i) => i.handle === "nope")).toBeUndefined();
   });
 
+  it("shows why a link was guessed and does not guess a rejected link again", async () => {
+    const { personId: carol } = await app.get(PeopleService).linkAccounts(tenantId, {
+      displayName: "Carol Diaz",
+      accounts: [
+        {
+          provider: "email",
+          externalId: "carol.diaz@acme.com",
+          source: "sync",
+          confidence: "verified",
+        },
+      ],
+    });
+    github.members.push({ login: "carol-diaz-acme", id: 60, name: "Carol Diaz" });
+    const sync = app.get(GithubIdentitySync);
+    await sync.sync(tenantId);
+
+    const [guess] = (await call("GET", "/api/admin/identities/suggested")).json();
+    expect(guess).toMatchObject({
+      handle: "carol-diaz-acme",
+      source: "profile_match",
+      person: { id: carol },
+      signals: ["name", "login"],
+    });
+    expect((await call("DELETE", `/api/admin/identities/${guess.id}`)).statusCode).toBe(204);
+
+    await sync.sync(tenantId);
+    expect((await call("GET", "/api/admin/identities/suggested")).json()).toEqual([]);
+  });
+
   it("manages API keys", async () => {
     const created = (await call("POST", "/api/admin/api-keys", { name: "billing" })).json();
     expect(created.key).toMatch(/^ntf_/);
@@ -629,6 +691,37 @@ teams:
     ]);
   });
 
+  const placeCheckJobs = async () =>
+    (
+      await db.execute(
+        sql`select count(*)::int as count from graphile_worker.jobs
+            where task_identifier = 'places.check'`,
+      )
+    ).rows[0]!.count;
+
+  it("shows what is wrong with a place's Slack channel", async () => {
+    await app.get(SlackConnectionsService).connect(tenantId, GOOD_SLACK_TOKEN);
+    await activateConfig(
+      app,
+      tenantId,
+      { "places.yaml": 'places: { feed: { slack: "#alerts" }, gone: { slack: "#nope" } }' },
+      "def",
+    );
+    await app.get(PlaceChecks).check(tenantId);
+
+    expect((await call("GET", "/api/admin/places")).json()).toEqual([
+      { name: "feed", channel: "slack", room: "#alerts", routes: [], defaultFor: [] },
+      {
+        name: "gone",
+        channel: "slack",
+        room: "#nope",
+        routes: [],
+        defaultFor: [],
+        issue: { level: "error", message: expect.stringContaining("#nope was not found") },
+      },
+    ]);
+  });
+
   it("manages hooks", async () => {
     const created = (
       await call("POST", "/api/admin/hooks", { name: "grafana", route: "r" })
@@ -657,5 +750,28 @@ teams:
     expect((await call("POST", "/api/admin/config/reload")).json()).toMatchObject({
       status: "valid",
     });
+  });
+
+  it("checks the places when a messenger is connected", async () => {
+    await db.execute(sql`delete from graphile_worker._private_jobs`);
+
+    const res = await call("PUT", "/api/admin/slack", {
+      botToken: GOOD_SLACK_TOKEN,
+      appToken: "xapp-test",
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(await placeCheckJobs()).toBe(1);
+  });
+
+  it("checks the places again when the reloaded config has not changed", async () => {
+    github.push("acme/notify-config", { "places.yaml": 'places: { feed: { slack: "#alerts" } }' });
+    await call("POST", "/api/admin/config/reload");
+    await db.execute(sql`delete from graphile_worker._private_jobs`);
+
+    expect((await call("POST", "/api/admin/config/reload")).json()).toMatchObject({
+      status: "unchanged",
+    });
+    expect(await placeCheckJobs()).toBe(1);
   });
 });

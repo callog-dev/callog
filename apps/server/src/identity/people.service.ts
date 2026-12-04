@@ -1,6 +1,8 @@
 import { Inject, Injectable, Logger } from "@nestjs/common";
 import { and, eq, or } from "drizzle-orm";
 import { DB, type Db, type DbOrTx, type Tx } from "../db/db";
+import { AuditService, type AuditActor } from "../audit/audit.service";
+import { GUESSED_SOURCES, rejectGuess } from "./link-guesses";
 import { TenantAdminsService } from "./tenant-admins.service";
 import {
   CONFIDENCE_LEVELS,
@@ -64,6 +66,7 @@ export class PeopleService {
   constructor(
     @Inject(DB) private readonly db: Db,
     private readonly admins: TenantAdminsService,
+    private readonly audit: AuditService,
   ) {}
 
   async linkAccounts(tenantId: string, input: LinkInput): Promise<LinkResult> {
@@ -255,6 +258,29 @@ export class PeopleService {
       `Person ${identity.personId} ${active ? "reactivated" : "deactivated"} (${provider}:${externalId})`,
     );
     return "changed";
+  }
+
+  /**
+   * An admin unlinks an account. Unlinking a guessed link rejects the guess, so syncs do not
+   * make it again. Returns false when there is no such identity.
+   */
+  async unlink(tenantId: string, identityId: string, actor: AuditActor): Promise<boolean> {
+    return this.db.transaction(async (tx) => {
+      const [row] = await tx
+        .delete(identities)
+        .where(and(eq(identities.tenantId, tenantId), eq(identities.id, identityId)))
+        .returning();
+      if (!row) return false;
+      if (GUESSED_SOURCES.includes(row.source)) {
+        await rejectGuess(
+          this.audit,
+          actor,
+          { tenantId, personId: row.personId, externalId: row.externalId },
+          tx,
+        );
+      }
+      return true;
+    });
   }
 
   /** Forgets one account, e.g. a GitHub user removed from the org. */

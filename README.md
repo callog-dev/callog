@@ -17,7 +17,7 @@ database, TLS, poolers, scripted setup and registering the App by hand, see
 ### 1. Get the files
 
 ```bash
-git clone --branch v0.5.1 --depth 1 https://github.com/callog-dev/callog && cd callog
+git clone --branch v0.5.2 --depth 1 https://github.com/callog-dev/callog && cd callog
 cp .env.example .env
 ```
 
@@ -28,7 +28,7 @@ Set three lines in `.env` and leave the rest empty:
 ```bash
 PUBLIC_URL=https://callog.acme.dev            # the address people will open; http://localhost:3000 to try it
 ENCRYPTION_KEY=...                            # openssl rand -base64 32 — keep it with your database backups
-CALLOG_IMAGE=ghcr.io/callog-dev/callog:0.5.1  # empty = build from source
+CALLOG_IMAGE=ghcr.io/callog-dev/callog:0.5.2  # empty = build from source
 ```
 
 ### 3. Start
@@ -70,7 +70,9 @@ started** checklist on the Overview page covers the rest:
   routes, teams, and places — rooms by name, so that routes and senders say `deploys` and one
   file says which Slack channel that is. No logins or emails. Every push to its default branch
   is validated and loaded; an invalid config is rejected and the previous one stays active.
-- **A first notification** — send a route's example to yourself and copy the
+  Set the channel of the template's place in `places.yaml` first: until then it is rejected.
+- **A first notification** — post a route's example to the places the route delivers to (the
+  page lists them and asks before it sends; the message mentions you) and copy the
   [GitHub Action](packages/action/README.md) step that sends it from a workflow. Its `url:` must
   be reachable from the runner: on a laptop, use the address
   `cloudflared tunnel --url http://localhost:3000` prints (smee relays only webhooks).
@@ -108,6 +110,18 @@ or a channel: that is the config's business.
   that JSON and can group repeats of the same alert into one message. Ready-made routes are
   in [templates/presets](templates/presets); the first is for Grafana Alerting. Connecting
   one is described in [docs/setup.md](docs/setup.md#11-places-hooks-and-alert-sources).
+
+A sender sees what became of its notification with `GET /v1/notifications/:id`, and can stop
+it while it is not delivered yet with the same credential it sent it with:
+
+```bash
+curl -X POST $PUBLIC_URL/v1/notifications/$NOTIFICATION_ID/cancel \
+  -H "Authorization: Bearer $NOTIFY_API_KEY"
+```
+
+`200` means it was cancelled: deliveries not sent yet are dropped, messages already sent stay.
+`409` means it is too late; the body's `status` says what became of it. `404` means there is no
+such notification, or another sender sent it.
 
 A route with personal copies (`dm: true`) does not give up on a person at the first refusal:
 a copy a messenger will not take goes to the person's other messenger, then to the room of the

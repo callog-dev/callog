@@ -258,6 +258,21 @@ this one file. The bot posts to public Slack channels without being invited; inv
 private channel a place or a team uses, and add the Telegram bot to the groups behind
 Telegram places.
 
+A Slack place is a channel name or a channel ID (`slack: "C0123ABCDEF"`, from the channel's
+details in Slack). A name is looked up among the channels the bot is a member of, then among
+all public channels of the workspace. In a workspace with thousands of channels the second
+lookup takes many requests against Slack's rate limit, so the first notification to a channel
+the bot is not in can take a while: invite the bot to the channel, or use the ID.
+
+A config repo created from the template starts with one place, `updates`, whose channel is the
+placeholder `<channel ID or #name>`. A config with the placeholder does not pass validation —
+`notify validate` and the server report `places.updates.slack: set a channel` — so the first
+test is never posted to a channel nobody picked. Replace it with the channel ID or name.
+
+The names are looked up when a config is loaded. A place whose channel was not found is listed
+on the Config page and in Settings → Places; after fixing it in Slack (inviting the bot,
+unarchiving the channel) or in the config, press **Load now** to check again.
+
 **Hooks.** A system that sends its own webhooks cannot build Callog's request, and often cannot
 hold an API key. In Settings → Hooks an admin creates a hook for one route and gets its URL,
 shown once. Whatever JSON object is posted there becomes the notification's `data`; the route
@@ -304,3 +319,43 @@ message.
 **Reaching Callog.** Senders call the API under `/v1/`. On Kubernetes, senders in the cluster
 use the api Service, and senders outside it need the chart's `sendersIngress`; both are in the
 [chart's README](../charts/callog/README.md#senders).
+
+## 12. Linking GitHub accounts
+
+People come from Slack, anchored by their work email. Every hour Callog links the GitHub
+accounts of the org members to them: through verified domain emails (GitHub Enterprise Cloud
+with a verified domain) and through commits. A commit links its author when GitHub attributed
+it to the account and its email is someone's work email. At least 3 such commits in the last
+90 days make the link usable for mentions; fewer, or only older commits (up to a year back),
+make it a suggestion that an admin confirms in **People**. Commits are read from the
+repositories the GitHub App is installed on, the default branch only.
+
+**Members without work emails in commits.** For the rest Callog only suggests a link, when
+their GitHub data points to exactly one person:
+
+- the name on the GitHub profile or in commits matches the person's name: the same words,
+  ignoring case, accents and order, or one name adding a middle name to the other;
+- the login, without trailing parts such as `-acme` or `-dev` and without digits, spells the
+  part of the person's work email before the `@` (`john-smith-acme`, `johnsmith42` →
+  `john.smith@…`);
+- a personal email the member commits with has the same part before the `@`
+  (`johnsmith@gmail.com` → `john.smith@…`).
+
+A one-word name or email (`Omar`, `omar@…`) never suggests a link on its own; it only backs up
+other evidence for the same person. When a name fits several people, or several members fit one
+person, nothing is suggested. **People → Suggested links** shows why each link was guessed.
+Rejecting a guess is final: the next syncs do not make it again. To link that account later,
+use **Link** on the person's page.
+
+**Several email domains.** When people commit as `alice@acme.com` but their Slack email is
+`alice@acme.io`, list the organization's domains in `config.yaml`:
+
+```yaml
+email_domains: [acme.io, acme.com]
+```
+
+When Callog links GitHub accounts, the listed domains are synonyms: the same name before the
+`@` on any of them is one person, and such a commit or verified domain email counts as much as
+the Slack email itself. Recipients such as `email:alice@acme.com` still match the exact email. List at least two domains.
+Public mail providers (`gmail.com`, `outlook.com`, GitHub's `noreply` addresses, …) are
+rejected: a name there belongs to a different person on each domain.

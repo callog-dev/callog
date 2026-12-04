@@ -9,6 +9,9 @@ export interface AuditActor {
   githubLogin: string | null;
 }
 
+/** Callog itself, or a sender: nobody with a seat in the admin UI. */
+export const SYSTEM_ACTOR: AuditActor = { personId: null, githubLogin: null };
+
 export interface AuditEntry {
   tenantId: string;
   action: string;
@@ -32,6 +35,22 @@ export class AuditService {
       actorGithubLogin: entry.actor.personId ? null : entry.actor.githubLogin,
       details: entry.details ?? null,
     });
+  }
+
+  /** Every entry of one action, oldest first; only those about `subjectPersonIds` when given. */
+  async entries(tenantId: string, action: string, subjectPersonIds?: string[]) {
+    if (subjectPersonIds?.length === 0) return [];
+    return this.db
+      .select({ subjectPersonId: auditLog.subjectPersonId, details: auditLog.details })
+      .from(auditLog)
+      .where(
+        and(
+          eq(auditLog.tenantId, tenantId),
+          eq(auditLog.action, action),
+          subjectPersonIds ? inArray(auditLog.subjectPersonId, subjectPersonIds) : undefined,
+        ),
+      )
+      .orderBy(auditLog.createdAt);
   }
 
   /** When each action last happened and its details, e.g. a maintenance task's last run. */

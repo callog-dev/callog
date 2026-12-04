@@ -13,14 +13,14 @@ There are no logins or emails here: people link their accounts in Callog.
 
 ## First steps
 
-1. In `places.yaml`, change `#general` to a channel of yours.
+1. In `places.yaml`, set the channel of the `updates` place. Until then Validate fails.
 2. Open a pull request: the Validate workflow checks it and comments a preview of the message.
 3. Merge it and send a test notification from Callog → Admin.
 
 Then rename the route to what it announces and send to it from a workflow:
 
 ```yaml
-- uses: callog-dev/callog/packages/action@v0.5.1
+- uses: callog-dev/callog/packages/action@v0.5.2
   with:
     url: https://callog.acme.dev # your Callog address
     route: hello

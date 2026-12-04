@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   Body,
+  ConflictException,
   Controller,
   Delete,
   Get,
@@ -15,10 +16,22 @@ import {
   Req,
   UseGuards,
 } from "@nestjs/common";
-import { ownValue, parseRef, slugSchema, type ConfigIssue, type Ref } from "@callog/config-schema";
+import {
+  ownValue,
+  parseRef,
+  slugSchema,
+  splitRecipients,
+  type Config,
+  type ConfigIssue,
+  type Ref,
+  type Route,
+} from "@callog/config-schema";
 import { and, desc, eq, gte, ilike, inArray, lt, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { parseBody } from "../admin/parse-body";
+import { PlaceChecks } from "../channels/place-checks";
+import { DeliveryPlanner } from "../delivery/delivery-planner";
+import { parseDestination, type Target } from "../delivery/destinations";
 import { DB, type Db } from "../db/db";
 import {
   configVersions,
@@ -32,11 +45,14 @@ import {
 import type { AccessGaps } from "../github/app-access";
 import { AppAccessService } from "../github/app-access.service";
 import { GithubAppService } from "../github/github-app.service";
+import { guessSignals, type GuessSignal } from "../identity/link-guesses";
 import { PeopleService } from "../identity/people.service";
 import { AuditService } from "../audit/audit.service";
 import { LifecycleJobs } from "../lifecycle/lifecycle.jobs";
 import { RetentionService } from "../lifecycle/retention.service";
 import { NotificationsService } from "../notifications/notifications.service";
+import type { NotifyRequest } from "../notifications/notify-request";
+import type { Producer } from "../producers/producer-auth.service";
 import { TraceService } from "../notifications/trace.service";
 import { PreferencesService } from "../identity/preferences.service";
 import { TenantAdminsService } from "../identity/tenant-admins.service";
@@ -56,6 +72,7 @@ import {
 } from "../telegram/admin-telegram.controller";
 import { TelegramSender } from "../telegram/telegram-sender";
 import { TelegramApiError } from "../telegram/telegram-api";
+import { TelegramChatTitles } from "../telegram/telegram-chat-titles";
 import { TelegramChatsService } from "../telegram/telegram-chats.service";
 import { TelegramConnectionsService } from "../telegram/telegram-connections.service";
 import { RecipientResolver, refsNaming } from "../routing/recipient-resolver";
@@ -146,6 +163,8 @@ function identityView(i: typeof identities.$inferSelect) {
 }
 
 /** Admin section of the web UI. Replaces the ADMIN_TOKEN endpoints for people. */
+const testRouteBody = z.object({ configVersion: z.string().optional() });
+
 @Controller("api/admin")
 @UseGuards(AdminSessionGuard)
 export class AdminApiController {
@@ -174,6 +193,9 @@ export class AdminApiController {
     private readonly lifecycle: LifecycleJobs,
     private readonly retention: RetentionService,
     private readonly telegramSender: TelegramSender,
+    private readonly placeChecks: PlaceChecks,
+    private readonly planner: DeliveryPlanner,
+    private readonly chatTitles: TelegramChatTitles,
   ) {}
 
   // ---- Teams ----
@@ -338,6 +360,20 @@ export class AdminApiController {
     };
   }
 
+  /** Stops a notification that is not delivered yet; what was already sent stays. */
+  @Post("notifications/:id/cancel")
+  @HttpCode(200)
+  async cancel(@Req() req: SessionRequest, @Param("id", ParseUUIDPipe) id: string) {
+    const session = req.session!;
+    await this.pipeline.cancel(
+      session.tenantId,
+      id,
+      { type: "admin", actor: signedBy(await this.loginOf(session)) },
+      session,
+    );
+    return { status: "cancelled" };
+  }
+
   /** Sends the failed deliveries of a failed or partially failed notification again. */
   @Post("notifications/:id/retry")
   @HttpCode(202)
@@ -404,18 +440,31 @@ export class AdminApiController {
     };
   }
 
-  /** Links guessed from commit history, waiting for an admin to confirm or reject them. */
+  /**
+   * Links guessed from commits or from names, logins and personal emails, waiting for an admin
+   * to confirm or reject them; `signals` says what each guess rests on.
+   */
   @Get("identities/suggested")
   async suggestedLinks(@Req() req: SessionRequest) {
+    const { tenantId } = req.session!;
     const rows = await this.db
       .select({ identity: identities, person: { id: persons.id, name: persons.displayName } })
       .from(identities)
       .innerJoin(persons, eq(persons.id, identities.personId))
-      .where(
-        and(eq(identities.tenantId, req.session!.tenantId), eq(identities.confidence, "suggested")),
-      )
+      .where(and(eq(identities.tenantId, tenantId), eq(identities.confidence, "suggested")))
       .orderBy(persons.displayName, identities.createdAt);
-    return rows.map((r) => ({ ...identityView(r.identity), person: r.person }));
+    const signals = await guessSignals(
+      this.audit,
+      tenantId,
+      rows.map((r) => r.person.id),
+    );
+    return rows.map((r) => ({
+      ...identityView(r.identity),
+      person: r.person,
+      signals: (r.identity.source === "commit_heuristic"
+        ? ["commits"]
+        : (signals(r.identity.externalId, r.person.id) ?? [])) satisfies GuessSignal[],
+    }));
   }
 
   /** Active people for pickers (link an account, grant the admin role). */
@@ -505,11 +554,8 @@ export class AdminApiController {
   @Delete("identities/:id")
   @HttpCode(204)
   async unlink(@Req() req: SessionRequest, @Param("id", ParseUUIDPipe) id: string): Promise<void> {
-    const rows = await this.db
-      .delete(identities)
-      .where(and(eq(identities.tenantId, req.session!.tenantId), eq(identities.id, id)))
-      .returning({ id: identities.id });
-    if (rows.length === 0) throw new NotFoundException();
+    const session = req.session!;
+    if (!(await this.people.unlink(session.tenantId, id, session))) throw new NotFoundException();
   }
 
   /** Links an account to a person by hand (verified, source admin); resolves GitHub logins to ids. */
@@ -613,8 +659,9 @@ export class AdminApiController {
   /** The places of the active config: the room behind each name, and the routes that use it. */
   @Get("places")
   async listPlaces(@Req() req: SessionRequest) {
-    const config = (await this.configs.getActive(req.session!.tenantId))?.config;
-    if (!config) return [];
+    const active = await this.configs.getActive(req.session!.tenantId);
+    if (!active) return [];
+    const { config, placeIssues } = active;
     const routes = Object.values(config.routes);
     const places = Object.entries(config.places).sort(([a], [b]) => a.localeCompare(b));
     return places.map(([name, place]) => {
@@ -628,6 +675,7 @@ export class AdminApiController {
           .filter((r) => r.destinations.some((d) => "place" in d && d.place === name))
           .map((r) => r.id),
         defaultFor: routes.filter((r) => r.default_place === name).map((r) => r.id),
+        issue: ownValue(placeIssues, name),
       };
     });
   }
@@ -637,33 +685,97 @@ export class AdminApiController {
   // ---- Test notification ----
 
   /**
+   * Where a test of the route would be posted, from the planning a real notification goes
+   * through: the admin confirms these before anything is sent.
+   */
+  @Get("routes/:routeId/test")
+  async testTargets(@Req() req: SessionRequest, @Param("routeId") routeId: string) {
+    const { tenantId } = req.session!;
+    const { config, configVersion, route, body } = await this.testOf(req.session!, routeId);
+    const { people, places } = splitRecipients(this.pipeline.recipientsOf(route, config, body));
+    const { targets } = await this.planner.plan(tenantId, route, config, people, places);
+    const rooms = targets.flatMap((t) => [t, ...(t.fallbacks ?? [])]);
+    const [name, titles] = await Promise.all([
+      this.trace.names(
+        tenantId,
+        targets.flatMap((t) => t.forPeople ?? []),
+      ),
+      // Telegram rooms are raw chat ids; show the chat title when the bot can see it.
+      this.chatTitles.titles(
+        tenantId,
+        rooms
+          .filter(
+            (t) => t.provider === "telegram" && parseDestination(t.destination).kind === "place",
+          )
+          .map((t) => t.destination),
+      ),
+    ]);
+    const describe = ({ provider, destination }: Target) => {
+      const { kind, id } = parseDestination(destination);
+      return { provider, kind, destination: id, label: titles.get(destination) };
+    };
+    return {
+      configVersion,
+      targets: targets.map((target) => ({
+        ...describe(target),
+        for: (target.forPeople ?? []).map(name),
+        // Where the message goes instead when this one cannot be delivered.
+        fallbacks: (target.fallbacks ?? []).map(describe),
+      })),
+    };
+  }
+
+  /**
    * Sends the route's first example through the normal pipeline, mentioning whoever pressed
    * the button: it proves the config, the channels and the person's links at once.
    */
   @Post("routes/:routeId/test")
-  async testRoute(@Req() req: SessionRequest, @Param("routeId") routeId: string) {
-    const session = req.session!;
-    const route = ownValue(
-      (await this.configs.getActive(session.tenantId))?.config.routes ?? {},
-      routeId,
-    );
+  async testRoute(
+    @Req() req: SessionRequest,
+    @Param("routeId") routeId: string,
+    @Body() confirmed: unknown,
+  ) {
+    const { configVersion, producer, body } = await this.testOf(req.session!, routeId);
+    // The admin confirmed the places of one config: another one may post elsewhere.
+    const expected = parseBody(testRouteBody, confirmed ?? {}).configVersion;
+    if (expected && expected !== configVersion) {
+      throw new ConflictException("The config changed: check where the test goes again");
+    }
+    const { notificationId } = await this.pipeline.accept(producer, body);
+    return { notificationId };
+  }
+
+  /** The notification "Send test" sends: the route's first example, addressed to the admin. */
+  private async testOf(
+    session: NonNullable<SessionRequest["session"]>,
+    routeId: string,
+  ): Promise<{
+    config: Config;
+    configVersion: string;
+    route: Route;
+    producer: Producer;
+    body: NotifyRequest;
+  }> {
+    const active = await this.configs.getActive(session.tenantId);
+    const route = active && ownValue(active.config.routes, routeId);
     if (!route) throw new NotFoundException(`Route "${routeId}" is not in the active config`);
-    const login =
-      session.githubLogin ?? (await this.githubLoginOf(session.tenantId, session.personId!));
-    const { notificationId } = await this.pipeline.accept(
-      {
+    const login = await this.loginOf(session);
+    return {
+      config: active.config,
+      configVersion: active.versionId,
+      route,
+      producer: {
         tenantId: session.tenantId,
-        source: { type: "admin_test", actor: login ? `@${login}` : "an admin" },
+        source: { type: "admin_test", actor: signedBy(login) },
         label: "A test from the admin UI",
       },
-      {
+      body: {
         route: route.id,
         data: route.examples[0]?.data ?? {},
         recipients: login ? [`github:${login}`] : [],
         update: false,
       },
-    );
-    return { notificationId };
+    };
   }
 
   // ---- Channels ----
@@ -676,6 +788,7 @@ export class AdminApiController {
     try {
       const connection = await this.slack.connect(tenantId, botToken, appToken);
       await this.slackEvents.requestSync(tenantId);
+      await this.placeChecks.request(tenantId);
       return { team: connection.teamName };
     } catch (err) {
       if (err instanceof SlackTokenRejectedError) throw new BadRequestException(err.message);
@@ -1011,8 +1124,16 @@ export class AdminApiController {
   }
 
   @Post("config/reload")
-  reload(@Req() req: SessionRequest) {
-    return this.loader.load(req.session!.tenantId);
+  async reload(@Req() req: SessionRequest) {
+    const { tenantId } = req.session!;
+    const result = await this.loader.load(tenantId);
+    // Also when nothing was loaded: this is how an admin checks again after fixing a room.
+    await this.placeChecks.request(tenantId);
+    return result;
+  }
+
+  private async loginOf(session: NonNullable<SessionRequest["session"]>) {
+    return session.githubLogin ?? (await this.githubLoginOf(session.tenantId, session.personId!));
   }
 
   private async githubLoginOf(tenantId: string, personId: string): Promise<string | undefined> {
@@ -1047,4 +1168,9 @@ export class AdminApiController {
       throw err;
     }
   }
+}
+
+/** How an admin's action is signed where other people see it. */
+function signedBy(login: string | undefined): string {
+  return login ? `@${login}` : "an admin";
 }

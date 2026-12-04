@@ -112,26 +112,43 @@ export const api = {
 // ---- Admin ----
 
 export type NotificationStatus =
-  "accepted" | "processing" | "delivered" | "partially_failed" | "failed";
+  "accepted" | "processing" | "delivered" | "partially_failed" | "failed" | "cancelled";
 
 export interface DeliverySummary {
   provider: "slack" | "telegram";
   destination: string;
-  status: "pending" | "sent" | "failed";
+  status: "pending" | "sent" | "failed" | "cancelled";
 }
+
+export type NotificationSource =
+  | { type: "github_oidc"; repository: string }
+  | { type: "api_key"; apiKeyName: string }
+  | { type: "hook"; hookId: string; hookName: string; routeId: string }
+  | { type: "admin_test"; actor: string };
 
 export interface NotificationRow {
   id: string;
   route: string;
   status: NotificationStatus;
-  source:
-    | { type: "github_oidc"; repository: string }
-    | { type: "api_key"; apiKeyName: string }
-    | { type: "hook"; hookId: string; hookName: string; routeId: string }
-    | { type: "admin_test"; actor: string };
+  source: NotificationSource;
   threadKey: string | null;
   createdAt: string;
   deliveries: DeliverySummary[];
+}
+
+/** A room, or someone's direct messages, in one channel. */
+export interface TargetRoom {
+  provider: "slack" | "telegram";
+  kind: "place" | "person";
+  destination: string;
+  /** A human-readable name (Telegram chat title) when the server knows one. */
+  label?: string;
+}
+
+/** Where a test of a route is posted, whom a personal copy is for, and where it goes if that fails. */
+export interface TestTarget extends TargetRoom {
+  for: TracedRecipient[];
+  fallbacks: TargetRoom[];
 }
 
 /** Someone a trace talks about: the ref, and the person's name when Callog knows them. */
@@ -159,12 +176,18 @@ export interface TracedDelivery extends DeliverySummary {
   fallbackTo: string | null;
 }
 
+/** Who stopped a notification: an admin (`@login` or a name), or its sender. */
+export type CancelledBy =
+  { type: "admin"; actor: string } | { type: "sender"; source: NotificationSource };
+
 export interface NotificationDetails extends Omit<NotificationRow, "deliveries"> {
   data: Record<string, unknown>;
   recipients: string[];
   update: boolean;
   /** Set when the route groups repeats: `joined` means this one edited an earlier message. */
   group: { key: string; joined: boolean } | null;
+  /** Who stopped it and when; deliveries still pending then were cancelled. */
+  cancelled: { at: string; by: CancelledBy } | null;
   notes: TraceNote[];
   deliveries: TracedDelivery[];
 }
@@ -185,6 +208,7 @@ export type AdminIdentity = AdminPerson["identities"][number];
 
 export interface SuggestedLink extends AdminIdentity {
   person: PersonOption;
+  signals: ("commits" | "name" | "login" | "email")[];
 }
 
 export interface PersonDetails extends AdminPerson {
@@ -275,6 +299,8 @@ export interface PlaceInfo {
   routes: string[];
   /** Routes that post here when a notification reaches nobody else. */
   defaultFor: string[];
+  /** What the last check of the room found wrong; an error stops messages to the place. */
+  issue?: { level: "error" | "warning"; message: string };
 }
 
 /** What the GitHub App's installation lacks of what the server needs. */
@@ -418,10 +444,17 @@ export const adminApi = {
       `/api/admin/notifications?${q}`,
     );
   },
-  testRoute: (routeId: string) =>
+  testTargets: (routeId: string) =>
+    request<{ configVersion: string; targets: TestTarget[] }>(
+      "GET",
+      `/api/admin/routes/${encodeURIComponent(routeId)}/test`,
+    ),
+  /** `configVersion` is the config whose places the admin confirmed; another one is refused. */
+  testRoute: (routeId: string, configVersion: string) =>
     request<{ notificationId: string }>(
       "POST",
       `/api/admin/routes/${encodeURIComponent(routeId)}/test`,
+      { configVersion },
     ),
   notificationCount: (params: Record<string, string | undefined> & { after: string }) =>
     request<{ count: number }>(
@@ -432,6 +465,8 @@ export const adminApi = {
     ),
   notification: (id: string) =>
     request<NotificationDetails>("GET", `/api/admin/notifications/${id}`),
+  cancelNotification: (id: string) =>
+    request<{ status: "cancelled" }>("POST", `/api/admin/notifications/${id}/cancel`),
   retryNotification: (id: string) =>
     request<{ status: "accepted" }>("POST", `/api/admin/notifications/${id}/retry`),
   people: (params: { q: string; status: string; page: string }) => {

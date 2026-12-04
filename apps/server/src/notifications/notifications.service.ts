@@ -15,6 +15,7 @@ import {
   parseRef,
   placeOf,
   splitRecipients,
+  type Config,
   type Route,
 } from "@callog/config-schema";
 import { renderGroupKey, renderRouteRecipients, TemplateRenderError } from "@callog/templates";
@@ -22,11 +23,20 @@ import { and, desc, eq, gt, isNull, lte, sql } from "drizzle-orm";
 import { AuditService, type AuditActor } from "../audit/audit.service";
 import { sha256Hex } from "../crypto/digest";
 import { DB, type Db } from "../db/db";
-import { deliveries, idempotencyKeys, notifications } from "../db/schema";
+import {
+  deliveries,
+  idempotencyKeys,
+  isOpen,
+  isSameSender,
+  notifications,
+  type CancelledBy,
+  type NotificationSource,
+} from "../db/schema";
 import { ProducerAuthService, type Producer } from "../producers/producer-auth.service";
 import { QueueService } from "../queue/queue.service";
 import { TenantConfigService } from "../tenant-config/tenant-config.service";
 import { MetricsService } from "../metrics/metrics.service";
+import { cancelPending } from "./cancel-pending";
 import { DataValidator } from "./data-validator";
 import { GROUP_THREAD_PREFIX, MAX_RECIPIENTS, type NotifyRequest } from "./notify-request";
 import { TraceService } from "./trace.service";
@@ -37,6 +47,9 @@ export const DELIVER_TASK = "notification.deliver";
  * the delivery retry window.
  */
 export const DELIVER_MAX_ATTEMPTS = 8;
+
+/** One delivery job per notification, so cancelling can take it off the queue. */
+const deliverJobKey = (notificationId: string) => `deliver:${notificationId}`;
 
 function threadQueueName(tenantId: string, threadKey: string | null | undefined) {
   return threadKey ? `thread:${tenantId}:${threadKey}` : undefined;
@@ -69,6 +82,27 @@ export class NotificationsService {
     private readonly trace: TraceService,
   ) {}
 
+  /**
+   * Whom a request reaches: the recipients it names, then the route's own. Those come from
+   * data the sender may not control, so the ones that lead nowhere are dropped instead of
+   * failing the request.
+   */
+  recipientsOf(route: Route, config: Config, request: Pick<NotifyRequest, "recipients" | "data">) {
+    return [
+      ...new Set([
+        ...request.recipients,
+        ...(
+          this.renderLeniently(route, "recipients", () =>
+            renderRouteRecipients(route, request.data),
+          ) ?? []
+        ).filter((recipient) => {
+          const place = placeOf(recipient);
+          return place === undefined || isKnownPlace(config, place);
+        }),
+      ]),
+    ].slice(0, MAX_RECIPIENTS);
+  }
+
   async accept(
     producer: Producer,
     request: NotifyRequest,
@@ -89,9 +123,8 @@ export class NotificationsService {
     if (!route) throw new NotFoundException(`Route "${request.route}" not found`);
     this.auth.assertAllowed(route, producer);
 
-    const isKnownPlace = (name: string) => ownValue(active.config.places, name) !== undefined;
     const unknownPlaces = splitRecipients(request.recipients).places.filter(
-      (name) => !isKnownPlace(name),
+      (name) => !isKnownPlace(active.config, name),
     );
     if (unknownPlaces.length > 0) {
       throw new UnprocessableEntityException({
@@ -121,21 +154,7 @@ export class NotificationsService {
       }
     }
 
-    // The route's own recipients come from data the sender may not control, so the ones
-    // that lead nowhere are dropped instead of failing the request.
-    const recipients = [
-      ...new Set([
-        ...request.recipients,
-        ...(
-          this.renderLeniently(route, "recipients", () =>
-            renderRouteRecipients(route, request.data),
-          ) ?? []
-        ).filter((recipient) => {
-          const place = placeOf(recipient);
-          return place === undefined || isKnownPlace(place);
-        }),
-      ]),
-    ].slice(0, MAX_RECIPIENTS);
+    const recipients = this.recipientsOf(route, active.config, request);
     if (route.id === DIRECT_ROUTE.id && recipients.length === 0) {
       throw new UnprocessableEntityException("The direct route needs recipients");
     }
@@ -188,12 +207,15 @@ export class NotificationsService {
     }
   }
 
-  async get(tenantId: string, notificationId: string) {
+  /** What became of a notification, for its sender. */
+  async get(sender: Pick<Producer, "tenantId" | "source">, notificationId: string) {
     const [notification] = await this.db
       .select()
       .from(notifications)
-      .where(and(eq(notifications.tenantId, tenantId), eq(notifications.id, notificationId)));
-    if (!notification) throw new NotFoundException("Notification not found");
+      .where(
+        and(eq(notifications.tenantId, sender.tenantId), eq(notifications.id, notificationId)),
+      );
+    assertVisible(notification, sender.source);
     const trace = await this.trace.of(notification);
     return {
       id: notification.id,
@@ -203,6 +225,11 @@ export class NotificationsService {
       urgency: notification.urgency,
       created_at: notification.createdAt,
       group: trace.group,
+      /** Senders learn who cancelled (an admin, or they themselves), not which admin. */
+      cancelled: trace.cancelled && {
+        at: trace.cancelled.at,
+        by: { type: trace.cancelled.by.type },
+      },
       /**
        * Which of the recipients the sender named led nowhere. What is known about people —
        * their names, their accounts, what they muted — is for admins, not for senders.
@@ -264,6 +291,48 @@ export class NotificationsService {
           action: "notification.retried",
           actor,
           details: { notificationId, deliveries: retried.length },
+        },
+        tx,
+      );
+    });
+  }
+
+  /**
+   * Stops a notification that is not delivered yet: what is still pending is cancelled and
+   * its job leaves the queue. What was already sent stays. A job already running sees the
+   * cancellation before each delivery (DeliveryService). A sender may stop only what it sent.
+   */
+  async cancel(
+    tenantId: string,
+    notificationId: string,
+    by: CancelledBy,
+    actor: AuditActor,
+  ): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      const [notification] = await tx
+        .select({ status: notifications.status, source: notifications.source })
+        .from(notifications)
+        .where(and(eq(notifications.tenantId, tenantId), eq(notifications.id, notificationId)))
+        .for("update");
+      assertVisible(notification, by.type === "sender" ? by.source : undefined);
+      if (!isOpen(notification.status)) {
+        throw new ConflictException({
+          message: `Nothing to cancel: the notification is ${notification.status}`,
+          status: notification.status,
+        });
+      }
+      const cancelled = await cancelPending(tx, notificationId);
+      await tx
+        .update(notifications)
+        .set({ status: "cancelled", cancelledAt: new Date(), cancelledBy: by })
+        .where(eq(notifications.id, notificationId));
+      await this.queue.remove(deliverJobKey(notificationId), tx);
+      await this.audit.record(
+        {
+          tenantId,
+          action: "notification.cancelled",
+          actor,
+          details: { notificationId, deliveries: cancelled.length, by },
         },
         tx,
       );
@@ -336,7 +405,11 @@ export class NotificationsService {
     return this.queue.enqueue(
       DELIVER_TASK,
       { notificationId },
-      { queueName: threadQueueName(tenantId, threadKey), maxAttempts: DELIVER_MAX_ATTEMPTS },
+      {
+        queueName: threadQueueName(tenantId, threadKey),
+        jobKey: deliverJobKey(notificationId),
+        maxAttempts: DELIVER_MAX_ATTEMPTS,
+      },
       tx,
     );
   }
@@ -373,6 +446,23 @@ export class NotificationsService {
     }
     return existing.notificationId;
   }
+}
+
+/**
+ * 404 when there is no such notification, or when `sender` (if given) did not send it: the
+ * same answer, so a sender cannot learn what others sent.
+ */
+function assertVisible<T extends { source: NotificationSource }>(
+  notification: T | undefined,
+  sender: NotificationSource | undefined,
+): asserts notification is T {
+  if (!notification || (sender && !isSameSender(notification.source, sender))) {
+    throw new NotFoundException("Notification not found");
+  }
+}
+
+function isKnownPlace(config: Config, name: string): boolean {
+  return ownValue(config.places, name) !== undefined;
 }
 
 function hashRequest(request: { request: NotifyRequest; source: Producer["source"] }): string {

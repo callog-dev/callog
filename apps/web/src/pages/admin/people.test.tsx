@@ -45,4 +45,42 @@ describe("PeoplePage", () => {
     expect(asked.at(-1)?.get("q")).toBe("seven");
     expect(asked.at(-1)?.get("page")).toBe("1");
   });
+
+  it("shows why each suggested link was guessed", async () => {
+    const link = (id: string, handle: string, source: string, signals: string[]) => ({
+      id,
+      provider: "github",
+      externalId: id,
+      handle,
+      source,
+      confidence: "suggested",
+      person: { id: `p-${id}`, name: `Person ${id}` },
+      signals,
+    });
+    server.use(
+      http.get("*/api/admin/unmapped", () => HttpResponse.json([])),
+      http.get("*/api/admin/people", () =>
+        HttpResponse.json({ items: [], total: 0, pageSize: 50 }),
+      ),
+      http.get("*/api/admin/identities/suggested", () =>
+        HttpResponse.json([
+          link("1", "from-commits", "commit_heuristic", ["commits"]),
+          link("2", "from-profile", "profile_match", ["name", "login"]),
+        ]),
+      ),
+    );
+    renderPage(
+      <Routes>
+        <Route path="/manage/people/*" element={<PeoplePage />} />
+      </Routes>,
+      "/manage/people/suggested",
+    );
+
+    const commits = (await screen.findByText("from-commits")).closest("tr")!;
+    expect(commits).toHaveTextContent("commits");
+    const profile = screen.getByText("from-profile").closest("tr")!;
+    expect(profile).toHaveTextContent("name");
+    expect(profile).toHaveTextContent("login");
+    expect(profile).not.toHaveTextContent("commits");
+  });
 });
