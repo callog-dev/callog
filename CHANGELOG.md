@@ -75,6 +75,9 @@ versions follow [semver](https://semver.org/): a **minor** release is a regular 
   is a member of first, and only then among all public channels, stopping at the page that
   has it. A rate limit from Slack is waited out instead of failing the delivery, and a retry
   continues the listing where it stopped instead of starting over.
+- Long content no longer spills out of dialogs and pages: the "Send test" dialog keeps its
+  buttons inside, wide tables scroll on their own instead of the whole page, and a place's
+  problem on the Places page wraps.
 
 ### Operator actions
 
